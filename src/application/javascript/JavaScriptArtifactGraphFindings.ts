@@ -8,6 +8,9 @@ import {
   type JavaScriptStaticAnalysis,
 } from "../../domain/javascript/javascriptStaticAnalysisTypes.js";
 import type { JavaScriptArtifactFile } from "../../domain/javascript/javascriptArtifactFiles.js";
+import { javascriptSourceRangeContains } from "../../domain/javascript/javascriptSourceCoordinates.js";
+import { compositeKey } from "../../domain/unicodeCodePointOrder.js";
+import type { JavaScriptArtifactAnalysis } from "./JavaScriptArtifactAnalysisTypes.js";
 import {
   addStaticInferenceEdge,
   applicationRootPath,
@@ -713,6 +716,13 @@ const resolveReference = (
 ): ResolvedReference | null => {
   const specifier = reference.specifier;
   if (specifier === null) return null;
+  const bundled = resolveBundlerKeyReference(
+    context,
+    sourcePath,
+    reference,
+    coverage,
+  );
+  if (bundled !== undefined) return bundled;
   const isWorker =
     reference.kind === "worker" || reference.kind === "service-worker";
   const resolutionSourcePath =
@@ -724,11 +734,6 @@ const resolveReference = (
   const viteDependency = specifier.startsWith(VITE_OUTPUT_DEPENDENCY_PREFIX)
     ? specifier.slice(VITE_OUTPUT_DEPENDENCY_PREFIX.length)
     : undefined;
-  const chunk =
-    isWorker || viteDependency !== undefined
-      ? null
-      : resolveBundlerChunkReference(context, sourcePath, reference);
-  if (chunk !== null) return chunk;
   // Only a recovered factory loader names a bundle module key. A real CommonJS
   // `require("electron")` inside a factory body records `commonjs-loader`, so its
   // specifier is an external package name even though the finding sits inside a
@@ -894,45 +899,170 @@ const ancestorDirectories = (sourcePath: string): string[] => {
   return directories;
 };
 
-const resolveBundlerChunkReference = (
+/** A key that a bundle loader reads from its runtime's registry. */
+interface BundlerKeyReference {
+  readonly kind: "module" | "chunk";
+  readonly key: string;
+  readonly specifier: string;
+}
+
+/**
+ * A factory-loader call names a module key, never a package. Static analysis
+ * records a loader `e(...)` chunk load as a dynamic import of a `chunk:` key.
+ */
+const bundlerKeyReference = (
+  reference: StaticReference,
+): BundlerKeyReference | undefined => {
+  const { kind, loader, specifier } = reference;
+  if (specifier === null) return undefined;
+  if (kind === "require" && loader === "factory-loader")
+    return { kind: "module", key: specifier, specifier };
+  return kind === "dynamic-import" && specifier.startsWith("chunk:")
+    ? { kind: "chunk", key: specifier.slice("chunk:".length), specifier }
+    : undefined;
+};
+
+/**
+ * Resolve a bundle key in the registry of the loader's runtime; it never names
+ * a package, file, or URL. Undefined leaves the reference to module-specifier
+ * resolution.
+ */
+const resolveBundlerKeyReference = (
   context: JavaScriptArtifactGraphContext,
   sourcePath: string,
   reference: StaticReference,
-): ResolvedReference | null => {
-  const key = reference.specifier?.startsWith("chunk:")
-    ? reference.specifier.slice("chunk:".length)
-    : null;
-  if (key === null) return null;
+  coverage: JavaScriptArtifactGraphCoverage,
+): ResolvedReference | null | undefined => {
+  const key = bundlerKeyReference(reference);
+  if (key === undefined) return undefined;
+  const runtime = bundlerLoaderRuntime(context, sourcePath, reference);
+  // An authored `import("chunk:...")` has the same form as a chunk load. Outside
+  // every registration no loader runtime reads it, so it stays a specifier.
+  if (key.kind === "chunk" && runtime === undefined) return undefined;
   const file = context.filesByPath.get(sourcePath);
   if (file === undefined) return null;
-  const registrations = (
+  const node =
+    runtime === undefined
+      ? undefined
+      : (key.kind === "module" ? context.moduleNodes : context.chunkNodes).get(
+          bundlerLookupKey(sourcePath, runtime, key.key),
+        );
+  if (node !== undefined)
+    return {
+      path: `${sourcePath}#${key.kind}:${key.key}`,
+      file,
+      node,
+      limitations: [],
+    };
+  const resolution = unresolvedBundlerKey(context.analysis, key, runtime);
+  return {
+    path: null,
+    file: null,
+    node: unresolvedReferenceNode(
+      context,
+      file,
+      reference,
+      coverage,
+      resolution,
+    ),
+    limitations: resolution.limitations,
+    // Loading a chunk only registers its modules. Requiring an unlinked
+    // module runs code whose imports were not examined.
+    ...(key.kind === "module"
+      ? { targetImportsUnexamined: true as const }
+      : {}),
+    resolution,
+  };
+};
+
+/**
+ * The runtime whose registry a bundle loader reads. A module factory records
+ * its runtime. A startup callback receives the loader of the registration that
+ * holds it; registrations of different runtimes around one call leave the
+ * runtime unknown.
+ */
+const bundlerLoaderRuntime = (
+  context: JavaScriptArtifactGraphContext,
+  sourcePath: string,
+  reference: StaticReference,
+): string | undefined => {
+  if (reference.module_runtime !== undefined) return reference.module_runtime;
+  const runtimes = new Set<string>();
+  for (const { runtime, location } of (
     context.analyzedFilesByPath?.get(sourcePath) ??
     context.analysis.files.find(
       ({ file: analyzedFile }) => analyzedFile.path === sourcePath,
     )
-  )?.javascript?.bundler_registrations.filter(({ runtime, modules }) =>
-    reference.module_runtime === undefined
-      ? reference.module_key === null
-      : runtime === reference.module_runtime &&
-        modules.some(
-          ({ module_key: moduleKey }) => moduleKey === reference.module_key,
-        ),
-  );
-  if (registrations === undefined) return null;
-  const candidates = registrations.flatMap(({ runtime }) => {
-    const node = context.chunkNodes.get(
-      bundlerLookupKey(sourcePath, runtime, key),
-    );
-    return node === undefined ? [] : [node];
-  });
-  const unique = [
-    ...new Map(candidates.map((node) => [node.node_id, node])).values(),
-  ];
-  if (unique.length !== 1) return null;
-  const node = unique[0];
-  return node === undefined
-    ? null
-    : { path: `${sourcePath}#chunk:${key}`, file, node, limitations: [] };
+  )?.javascript?.bundler_registrations ?? [])
+    if (javascriptSourceRangeContains(location, reference.location))
+      runtimes.add(runtime);
+  const [runtime] = runtimes;
+  return runtimes.size === 1 ? runtime : undefined;
+};
+
+/**
+ * Report why a bundle key is unresolved. Registrations are linked within one
+ * file, so a key that another file registers for the runtime, as split chunks
+ * do, is not established rather than absent.
+ */
+const unresolvedBundlerKey = (
+  analysis: JavaScriptArtifactAnalysis,
+  key: BundlerKeyReference,
+  runtime: string | undefined,
+): ArtifactPathResolution => {
+  const unresolved = {
+    declared_path: key.specifier,
+    resolution_context: "module-specifier",
+    resolved_path: null,
+  } as const;
+  if (runtime === undefined)
+    return {
+      ...unresolved,
+      resolution_status: "unavailable",
+      limitations: [
+        `The bundler runtime whose registry this loader reads is not established, so this ${key.kind} key is not matched to a registration.`,
+      ],
+    };
+  return registeredBundlerKeys(analysis).has(
+    compositeKey([key.kind, runtime, key.key]),
+  )
+    ? {
+        ...unresolved,
+        resolution_status: "unavailable",
+        limitations: [
+          `A bundler registration in another analyzed file holds this ${key.kind} key for the loader's runtime; registrations in other files are not linked.`,
+        ],
+      }
+    : {
+        ...unresolved,
+        resolution_status: "not-found",
+        limitations: [
+          `No analyzed bundler registration holds this ${key.kind} key for the loader's runtime.`,
+        ],
+      };
+};
+
+const registeredBundlerKeyIndex = new WeakMap<
+  JavaScriptArtifactAnalysis,
+  ReadonlySet<string>
+>();
+
+/** Index once per analysis the module and chunk keys each runtime holds. */
+const registeredBundlerKeys = (
+  analysis: JavaScriptArtifactAnalysis,
+): ReadonlySet<string> => {
+  const cached = registeredBundlerKeyIndex.get(analysis);
+  if (cached !== undefined) return cached;
+  const keys = new Set<string>();
+  for (const { javascript } of analysis.files)
+    for (const registration of javascript?.bundler_registrations ?? []) {
+      for (const chunkKey of registration.chunk_keys)
+        keys.add(compositeKey(["chunk", registration.runtime, chunkKey]));
+      for (const { module_key: moduleKey } of registration.modules)
+        keys.add(compositeKey(["module", registration.runtime, moduleKey]));
+    }
+  registeredBundlerKeyIndex.set(analysis, keys);
+  return keys;
 };
 
 const unresolvedReferenceNode = (

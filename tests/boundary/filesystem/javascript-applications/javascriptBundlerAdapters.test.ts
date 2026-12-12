@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import type { JavaScriptApplicationGraph } from "../../../../src/domain/javascript/javascriptApplicationGraph.js";
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
 
 import {
@@ -135,6 +136,159 @@ describe("Webpack and Rspack runtime adapters", () => {
           properties.specifier === "lazy",
       ),
     ).toBe(false);
+
+    // A startup callback receives its registration's loader, so its keys name
+    // that runtime's modules rather than packages.
+    expect(findReference(graph, "require", "10")).toMatchObject({
+      target_node_id: webpackModule?.node_id,
+      properties: { resolved_path: "renderer/chunks/runtime.js#module:10" },
+    });
+    expect(findReference(graph, "require", "src/entry.ts")).toMatchObject({
+      target_node_id: rspackModule?.node_id,
+      properties: {
+        resolved_path: "renderer/chunks/runtime.js#module:src/entry.ts",
+      },
+    });
+    // No registration of the runtime holds `missing`, as the bundler runtime
+    // edges above report; the key is neither a package nor a URL.
+    for (const [kind, specifier] of [
+      ["require", "missing"],
+      ["dynamic-import", "chunk:missing"],
+    ] as const)
+      expect(findReference(graph, kind, specifier)?.properties).toMatchObject({
+        resolved_path: null,
+        resolution_status: "not-found",
+      });
+  });
+});
+
+describe("Webpack and Rspack bundle keys", () => {
+  it("leaves keys that another chunk file registers unlinked but not absent", async () => {
+    const root = await createTestTempDirectory("rea-bundler-split-chunks-");
+    await writeFixtureFiles(root, {
+      "main.js": `
+        (self.webpackChunkapp = self.webpackChunkapp || []).push([
+          ["main"],
+          {
+            10: (module, exports, __webpack_require__) => {
+              exports.lazy = () => __webpack_require__.e("lazy").then(
+                __webpack_require__.bind(__webpack_require__, 20)
+              );
+              exports.missing = () => __webpack_require__(30);
+            }
+          },
+          (__webpack_require__) => { __webpack_require__(10); }
+        ]);
+      `,
+      "lazy.js": `
+        (self.webpackChunkapp = self.webpackChunkapp || []).push([
+          ["lazy"],
+          { 20: (module) => { module.exports = "lazy"; } }
+        ]);
+      `,
+      // Authored specifiers with a chunk: scheme are not bundle keys.
+      "authored.mjs": `
+        import bar from "chunk:bar";
+        export const lazy = () => import("chunk:lazy");
+        export { bar };
+      `,
+      "authored.cjs": `module.exports = require("chunk:baz");`,
+    });
+    const { graph } = await reconstructJavaScriptFixture(root);
+
+    // lazy.js registers chunk `lazy` and module 20 for the same runtime, but
+    // registrations are linked within one file only.
+    for (const [kind, specifier, registered] of [
+      ["require", "20", findModuleNodeByKey(graph, "20")],
+      [
+        "dynamic-import",
+        "chunk:lazy",
+        findChunkNode(graph, "webpackChunkapp", "lazy"),
+      ],
+    ] as const) {
+      expect(registered?.observations[0]?.properties.path).toBe("lazy.js");
+      expect(
+        findReference(graph, kind, specifier, "main.js")?.properties,
+      ).toMatchObject({
+        resolved_path: null,
+        resolution_status: "unavailable",
+      });
+    }
+    expect(
+      findReference(graph, "require", "30", "main.js")?.properties,
+    ).toMatchObject({ resolved_path: null, resolution_status: "not-found" });
+    for (const [kind, specifier] of [
+      ["static-import", "chunk:bar"],
+      ["dynamic-import", "chunk:lazy"],
+    ] as const)
+      expect(
+        findReference(graph, kind, specifier, "authored.mjs")?.properties,
+      ).toMatchObject({ resolution_status: "external" });
+    expect(
+      findReference(graph, "require", "chunk:baz", "authored.cjs")?.properties,
+    ).toMatchObject({ resolution_status: "external" });
+  });
+
+  it("links a startup callback key only within its own runtime", async () => {
+    const root = await createTestTempDirectory("rea-bundler-startup-scope-");
+    await writeFixtureFiles(root, {
+      "bundle.js": `
+        globalThis.webpackChunkA.push([["x"], {
+          1: (module) => { module.exports = "a"; },
+          3: (module) => { module.exports = "a3"; }
+        }]);
+        globalThis.webpackChunkB.push([["b"], {
+          1: (module) => { module.exports = "b"; }
+        }, (req) => { req(1); req(3); req.e("x"); }]);
+      `,
+    });
+    const { graph } = await reconstructJavaScriptFixture(root);
+    const runtimeModule = (runtime: string, key: string) =>
+      graph.nodes.find(
+        ({ identity }) =>
+          identity.strategy === "artifact-local-key" &&
+          identity.namespace === `${runtime}:module` &&
+          identity.key === key,
+      );
+
+    // Runtime B's callback receives B's loader. Runtime A registers module 3
+    // and chunk x in the same file, but not in B's registry.
+    expect(findReference(graph, "require", "1")?.target_node_id).toBe(
+      runtimeModule("webpackChunkB", "1")?.node_id,
+    );
+    for (const [kind, specifier, other] of [
+      ["require", "3", runtimeModule("webpackChunkA", "3")],
+      ["dynamic-import", "chunk:x", findChunkNode(graph, "webpackChunkA", "x")],
+    ] as const) {
+      const reference = findReference(graph, kind, specifier);
+      expect(reference?.properties).toMatchObject({
+        resolved_path: null,
+        resolution_status: "not-found",
+      });
+      expect(other).toBeDefined();
+      expect(reference?.target_node_id).not.toBe(other?.node_id);
+    }
+  });
+
+  it("keeps a module key unmatched when the loader's runtime is unknown", async () => {
+    const root = await createTestTempDirectory("rea-bundler-saved-loader-");
+    await writeFixtureFiles(root, {
+      "bundle.js": `
+        let saved;
+        globalThis.webpackChunkA.push([["a"], {
+          1: (module) => { module.exports = "a"; }
+        }, (req) => { saved = req; }]);
+        saved(1);
+      `,
+    });
+    const { graph } = await reconstructJavaScriptFixture(root);
+
+    // The call outside every registration does not establish which runtime's
+    // registry the saved loader reads, so the key is neither linked nor absent.
+    expect(findReference(graph, "require", "1")?.properties).toMatchObject({
+      resolved_path: null,
+      resolution_status: "unavailable",
+    });
   });
 });
 
@@ -265,3 +419,21 @@ const esmRuntimeFixture = async (): Promise<string> => {
   });
   return root;
 };
+
+/** Find the static reference edge for one specifier, optionally in one file. */
+const findReference = (
+  graph: JavaScriptApplicationGraph,
+  kind: string,
+  specifier: string,
+  path?: string,
+) =>
+  graph.edges.find(
+    ({ relation, properties, evidence: { location } }) =>
+      relation === "imports" &&
+      properties.kind === kind &&
+      properties.specifier === specifier &&
+      (path === undefined ||
+        (location.available &&
+          location.value.kind === "source-range" &&
+          location.value.source === path)),
+  );
