@@ -256,6 +256,14 @@ export interface DesktopExecContext {
 }
 
 const FILE_FIELD_CODES = new Set(["%f", "%F", "%u", "%U"]);
+// The specification removes deprecated field codes from the command line.
+const DEPRECATED_FIELD_CODES = new Set(["%d", "%D", "%n", "%N", "%v", "%m"]);
+// Codes that expand to nothing in a launch with no files; a standalone one
+// leaves no argument.
+const REMOVED_FIELD_CODES = new Set([
+  ...FILE_FIELD_CODES,
+  ...DEPRECATED_FIELD_CODES,
+]);
 
 /** Whether an `Exec` value takes files: it holds a `%f`, `%F`, `%u` or `%U` field code. */
 export const execTakesFiles = (exec: string): boolean => {
@@ -274,7 +282,7 @@ export const expandDesktopExec = (
 ): readonly string[] => {
   const expanded: string[] = [];
   for (const token of tokens) {
-    if (FILE_FIELD_CODES.has(token)) continue;
+    if (REMOVED_FIELD_CODES.has(token)) continue;
     if (token === "%i") {
       if (context.icon !== null) expanded.push("--icon", context.icon);
       continue;
@@ -284,7 +292,7 @@ export const expandDesktopExec = (
         if (code === "%") return "%";
         if (code === "c") return context.name ?? "";
         if (code === "k") return context.location ?? "";
-        return /[fFuUidDnNvm]/u.test(code) ? "" : match;
+        return REMOVED_FIELD_CODES.has(match) || match === "%i" ? "" : match;
       }),
     );
   }

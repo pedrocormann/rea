@@ -83,6 +83,38 @@ it.skipIf(process.platform === "win32")(
   },
 );
 
+it.skipIf(process.platform === "win32")(
+  "launches a desktop entry without its standalone deprecated field codes",
+  async () => {
+    const { home, environment } = await fixture();
+    // The Desktop Entry Specification removes deprecated field codes from the
+    // command line. A quoted "" is still an argument, and a code inside an
+    // argument is removed from that argument only.
+    const exec = 'notes-app "" %d %D %n %N %v %m --x=%m --name=%c';
+    await writeFile(
+      notesDesktopEntryPath(environment.XDG_DATA_DIRS),
+      `[Desktop Entry]\nType=Application\nName=Notes\nExec=${exec}\n`,
+    );
+    const result = await inspectLinuxApplication({
+      desktopEntry: "org.example.notes",
+      executable: undefined,
+      arguments: ["/tmp/today.md"],
+      environment,
+      home,
+      callerDirectory: home,
+    });
+    if (!result.ok) throw new Error(result.error.reason);
+    expect(result.value.inventory.argv).toEqual([
+      "notes-app",
+      "",
+      "--x=",
+      "--name=Notes",
+      "/tmp/today.md",
+    ]);
+    expect(result.value.inventory.desktop_entry?.exec).toBe(exec);
+  },
+);
+
 describe.skipIf(process.platform === "win32")(
   "explicit executable traversal",
   () => {
