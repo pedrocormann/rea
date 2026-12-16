@@ -351,14 +351,17 @@ it.each([42, 0xc1000002])(
 
 const ARM64E_V0 = { type: CPU.arm64.type, subtype: 0x80000002 } as const;
 const ARM64E_V1 = { type: CPU.arm64.type, subtype: 0x81000002 } as const;
+const ARM64E_X1 = { type: CPU.arm64.type, subtype: 0x8000000c } as const;
 
 it.each([
-  ["arm64e.v1 beside x86_64", [ARM64E_V1, CPU.x86_64], false],
-  ["arm64e.v1 before arm64e", [ARM64E_V1, ARM64E_V0], true],
-  ["arm64e before arm64e.v1", [ARM64E_V0, ARM64E_V1], true],
+  ["arm64e.v1 beside x86_64", "arm64e", [ARM64E_V1, CPU.x86_64], false],
+  ["arm64e.v1 before arm64e", "arm64e", [ARM64E_V1, ARM64E_V0], true],
+  ["arm64e before arm64e.v1", "arm64e", [ARM64E_V0, ARM64E_V1], true],
+  ["arm64e.x1 beside x86_64", "arm64e.x1", [ARM64E_X1, CPU.x86_64], false],
+  ["arm64e before arm64e.x1", "arm64e", [ARM64E_V0, ARM64E_X1], false],
 ] as const)(
-  "inspects the selected %s slice through codesign's arm64e selector",
-  async (_label, cpus, laterSliceShadowed) => {
+  "inspects the selected %s slice through codesign's %s selector",
+  async (_label, selector, cpus, laterSliceShadowed) => {
     const path = join(
       await createTestTempDirectory("rea-native-arm64e-abi-"),
       "fixture",
@@ -392,7 +395,7 @@ it.each([
     });
     const result = await client.execute("inspect_signature", {});
     if (!result.ok) throw result.error;
-    expect(calls[0]).toEqual(expect.arrayContaining(["-a", "arm64e"]));
+    expect(calls[0]).toEqual(expect.arrayContaining(["-a", selector]));
     expect(
       inspectSignatureSchema.parse(result.value.result).slices.unmapped,
     ).toBe(laterSliceShadowed);

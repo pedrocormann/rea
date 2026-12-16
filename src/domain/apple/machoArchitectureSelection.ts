@@ -3,6 +3,7 @@ import {
   ARM64_HOST_SUBTYPE_PREFERENCE,
   machoCpuSubtypeBase,
   machoHostSubtypeRank,
+  machoKnownArm64Subtype,
   X86_64_HOST_SUBTYPE_PREFERENCE,
   X86_HOST_SUBTYPE_PREFERENCE,
 } from "./machoCpuIdentity.js";
@@ -80,10 +81,15 @@ const codeSignArchitectureName = (
   const base = machoCpuSubtypeBase(cpuSubtype);
   if (
     capabilities !== 0 &&
-    !(cpuType === 0x0100000c && base === 2 && (capabilities & 0xf0) === 0x80) &&
+    !(
+      cpuType === 0x0100000c &&
+      (base === 2 || base === 12) &&
+      (capabilities & 0xf0) === 0x80
+    ) &&
     !(cpuType === 0x01000007 && base === 3 && capabilities === 0x80)
   )
     return undefined;
+  if (cpuType === 0x0100000c) return machoKnownArm64Subtype(cpuSubtype);
   return Object.values(MACHO_ARCHITECTURE_POLICIES)
     .find((policy) => policy.cpuType === cpuType)
     ?.subtypes.find(({ subtype }) => subtype === base)?.name;
